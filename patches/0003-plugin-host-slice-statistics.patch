@@ -1,7 +1,7 @@
-From 09f5df55ed46739bfcd6229f0811a62bf46ae83a Mon Sep 17 00:00:00 2001
+From 2292653047effe57aea676895b797c8c4938f7b9 Mon Sep 17 00:00:00 2001
 From: orca-kobra <orca-kobra@users.noreply.github.com>
 Date: Thu, 24 Sep 2026 20:59:00 +0200
-Subject: [PATCH 2/3] plugin host: expose per-filament slice statistics
+Subject: [PATCH 1/2] plugin host: expose per-filament slice statistics
 
 Add orca.host.slice_statistics(plate_index=-1). It returns the per-filament
 volumes of a plate's last valid slice (model, support, prime tower, flush,
@@ -15,40 +15,48 @@ and to estimate a filament changer's purge per colour change. The plate's
 slice result is now marked valid before SlicingJobComplete is fired, so a
 handler of that event can read it.
 ---
- src/slic3r/GUI/Plater.cpp                  |  9 ++-
- src/slic3r/plugin/host/PluginHostApp.cpp   | 88 ++++++++++++++++++++++
+ src/slic3r/GUI/Plater.cpp                  | 17 +++--
+ src/slic3r/plugin/host/PluginHostApp.cpp   | 89 ++++++++++++++++++++++
  tests/slic3rutils/test_plugin_host_api.cpp |  2 +-
- 3 files changed, 94 insertions(+), 5 deletions(-)
+ 3 files changed, 99 insertions(+), 9 deletions(-)
 
 diff --git a/src/slic3r/GUI/Plater.cpp b/src/slic3r/GUI/Plater.cpp
-index 6e4d3e34e..606da102f 100644
+index db7c69756..0b842455d 100644
 --- a/src/slic3r/GUI/Plater.cpp
 +++ b/src/slic3r/GUI/Plater.cpp
-@@ -13344,6 +13344,11 @@ void Plater::priv::on_process_completed(SlicingProcessCompletedEvent &evt)
+@@ -14209,6 +14209,15 @@ void Plater::priv::on_process_completed(SlicingProcessCompletedEvent &evt)
          is_finished = true;
      }
  
 +    //BBS: set the current plater's slice result to valid
++    // A failed export or upload keeps a complete FFF slice valid, so Print and Export can be run again.
 +    // Orca: before SlicingJobComplete, so its handlers see the result as valid
-+    if (!this->background_process.empty())
-+        this->background_process.get_current_plate()->update_slice_result_valid_state(evt.success());
++    if (!this->background_process.empty()) {
++        const bool slice_valid = evt.success() ||
++                                 (evt.export_failed() && printer_technology == ptFFF && this->background_process.finished());
++        this->background_process.get_current_plate()->update_slice_result_valid_state(slice_valid);
++    }
 +
      {
          Slic3r::LifecycleEventContext ctx;
          if (const PrintBase* print = this->background_process.current_print()) {
-@@ -13362,10 +13367,6 @@ void Plater::priv::on_process_completed(SlicingProcessCompletedEvent &evt)
+@@ -14227,14 +14236,6 @@ void Plater::priv::on_process_completed(SlicingProcessCompletedEvent &evt)
          Slic3r::fire_lifecycle_event(Slic3r::LifecycleEvent::SlicingJobComplete, ctx);
      }
  
 -    //BBS: set the current plater's slice result to valid
--    if (!this->background_process.empty())
--        this->background_process.get_current_plate()->update_slice_result_valid_state(evt.success());
+-    // A failed export or upload keeps a complete FFF slice valid, so Print and Export can be run again.
+-    if (!this->background_process.empty()) {
+-        const bool slice_valid = evt.success() ||
+-                                 (evt.export_failed() && printer_technology == ptFFF && this->background_process.finished());
+-        this->background_process.get_current_plate()->update_slice_result_valid_state(slice_valid);
+-    }
 -
      //BBS: update the action button according to the current plate's status
      bool ready_to_slice = !this->partplate_list.get_curr_plate()->is_slice_result_valid();
  
 diff --git a/src/slic3r/plugin/host/PluginHostApp.cpp b/src/slic3r/plugin/host/PluginHostApp.cpp
-index b7fb1cdad..c10ae6529 100644
+index 04c102585..54620449e 100644
 --- a/src/slic3r/plugin/host/PluginHostApp.cpp
 +++ b/src/slic3r/plugin/host/PluginHostApp.cpp
 @@ -3,6 +3,7 @@
@@ -162,24 +170,25 @@ index b7fb1cdad..c10ae6529 100644
  } // namespace
  
  // Access to the live GUI application: the Plater and the module-level
-@@ -185,6 +267,12 @@ void host_bindings::register_app(py::module_& host)
-              "Agent, model_id, connection ('lan' or 'cloud'), online, connected and firmware of the printer selected in the "
+@@ -205,6 +287,13 @@ void host_bindings::register_app(py::module_& host)
               "device list; model_id and firmware are empty for non-Bambu agents. None when none is selected. Print hosts "
-              "configured in the printer preset (OctoPrint and the like) are not in the device list.");
+              "configured in the printer preset (OctoPrint and the like) are not in the device list. UI thread only: from "
+              "a worker thread, where script_run scripts run, it raises RuntimeError.");
 +    host.def("slice_statistics", &slice_statistics, py::arg("plate_index") = -1,
 +             "Material usage of the last valid slice of a plate (plate_index -1 is the current plate), as the preview "
 +             "legend shows it: per filament (0-based index) the model, support, prime tower, flush and total volume in "
 +             "mm^3 plus diameter and density; total_filament_changes, total_flush_filament_changes and the filament "
 +             "changes in order as transitions (from, to, count; from is None for the first filament). None when the "
-+             "plate has no valid slice result.");
++             "plate has no valid slice result. UI thread only: from a worker thread, where script_run scripts run, it "
++             "raises RuntimeError.");
  }
  
  } // namespace Slic3r
 diff --git a/tests/slic3rutils/test_plugin_host_api.cpp b/tests/slic3rutils/test_plugin_host_api.cpp
-index 301acbc7c..ccc47504d 100644
+index 67104d516..b190ec1d5 100644
 --- a/tests/slic3rutils/test_plugin_host_api.cpp
 +++ b/tests/slic3rutils/test_plugin_host_api.cpp
-@@ -142,7 +142,7 @@ TEST_CASE("Plugin host API reports unavailable GUI objects before Orca app initi
+@@ -321,7 +321,7 @@ TEST_CASE("Plugin host API reports unavailable GUI objects before Orca app initi
      py::object host = import_orca_module().attr("host");
      py::object bundles = host.attr("preset").attr("bundles");
  
@@ -189,5 +198,5 @@ index 301acbc7c..ccc47504d 100644
          try {
              host.attr(function_name)();
 -- 
-2.56.0
+2.47.3
 
